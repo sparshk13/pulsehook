@@ -9,9 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from server.circuit_breaker import CircuitBreaker, CircuitState
 from server.config import settings
-from server.models import DeliveryAttempt, EventStatus, WebhookEvent
+from server.models import DeliveryAttempt, EventStatus, StreamOutbox, WebhookEvent
 from server.security import sign_payload
-from server.worker import process_batch
+from server.worker import flush_outbox, process_batch
 
 
 async def _create_endpoint(api_client: httpx.AsyncClient, target_url: str = "https://93.184.216.34/hook") -> dict:
@@ -430,6 +430,43 @@ async def test_worker_lease_recovery_and_stream_durability(
 
 
 @pytest.mark.asyncio
+async def test_outbox_resilience_when_redis_is_down(
+    api_client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    async def broken_xadd(*args, **kwargs):
+        raise RedisConnectionError("Redis down")
+
+    monkeypatch.setattr(redis_client, "xadd", broken_xadd)
+
+    # Ingestion still succeeds (202) and persists StreamOutbox with published_at=None
+    resp = await api_client.post(f"/ingest/{ep_id}", json={"outbox": True})
+    assert resp.status_code == 202
+    ev_id = uuid.UUID(resp.json()["event_id"])
+
+    async with db_session_factory() as session:
+        ob = await session.scalar(select(StreamOutbox).where(StreamOutbox.event_id == ev_id))
+        assert ob is not None
+        assert ob.published_at is None
+
+    # Restore Redis and flush outbox
+    monkeypatch.undo()
+    flushed = await flush_outbox(db_session_factory, redis_client)
+    assert flushed == 1
+
+    entries = await redis_client.xread({f"stream:{ep_id}": "0-0"}, count=10)
+    assert len(entries) == 1
+    assert len(entries[0][1]) == 1
+
+
+@pytest.mark.asyncio
 async def test_replay_api_resets_dead_event(
     api_client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -699,6 +736,43 @@ async def test_worker_lease_recovery_and_stream_durability(
         assert ev.locked_until is None
 
     # Verify Redis Stream durability: event published while no WS was connected is readable from 0-0
+    entries = await redis_client.xread({f"stream:{ep_id}": "0-0"}, count=10)
+    assert len(entries) == 1
+    assert len(entries[0][1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_outbox_resilience_when_redis_is_down(
+    api_client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    async def broken_xadd(*args, **kwargs):
+        raise RedisConnectionError("Redis down")
+
+    monkeypatch.setattr(redis_client, "xadd", broken_xadd)
+
+    # Ingestion still succeeds (202) and persists StreamOutbox with published_at=None
+    resp = await api_client.post(f"/ingest/{ep_id}", json={"outbox": True})
+    assert resp.status_code == 202
+    ev_id = uuid.UUID(resp.json()["event_id"])
+
+    async with db_session_factory() as session:
+        ob = await session.scalar(select(StreamOutbox).where(StreamOutbox.event_id == ev_id))
+        assert ob is not None
+        assert ob.published_at is None
+
+    # Restore Redis and flush outbox
+    monkeypatch.undo()
+    flushed = await flush_outbox(db_session_factory, redis_client)
+    assert flushed == 1
+
     entries = await redis_client.xread({f"stream:{ep_id}": "0-0"}, count=10)
     assert len(entries) == 1
     assert len(entries[0][1]) == 1

@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.circuit_breaker import CircuitBreaker
 from server.config import settings
 from server.db import Base, engine, get_db
-from server.models import DeliveryAttempt, Endpoint, EventStatus, WebhookEvent
+from server.models import DeliveryAttempt, Endpoint, EventStatus, StreamOutbox, WebhookEvent
 from server.security import (
     SSRFValidationError,
     authenticate_api_key,
@@ -99,8 +100,9 @@ class EndpointStatsOut(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    if settings.ENV.lower() != "production":
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     app.state.redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     try:
         yield
@@ -364,7 +366,10 @@ async def ingest_webhook(
 
     if x_idempotency_key:
         idem_redis_key = f"idem:{endpoint_id}:{x_idempotency_key}"
-        acquired = await redis.set(idem_redis_key, "1", nx=True, ex=86400)
+        try:
+            acquired = await redis.set(idem_redis_key, "1", nx=True, ex=86400)
+        except RedisError:
+            acquired = True
         if not acquired:
             existing = await db.scalar(
                 select(WebhookEvent).where(
@@ -379,7 +384,22 @@ async def ingest_webhook(
                 )
 
     now = datetime.now(timezone.utc)
+    event_id = uuid.uuid4()
+    body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    signature = sign_payload(body_bytes, endpoint.signing_secret)
+    envelope = {
+        "event_id": str(event_id),
+        "endpoint_id": str(endpoint.id),
+        "payload": payload,
+        "headers": {
+            "Content-Type": "application/json",
+            "X-PulseHook-Signature": signature,
+            "X-PulseHook-Event-Id": str(event_id),
+        },
+    }
+
     event = WebhookEvent(
+        id=event_id,
         endpoint_id=endpoint.id,
         idempotency_key=x_idempotency_key,
         headers=sanitize_headers(request.headers),
@@ -387,11 +407,16 @@ async def ingest_webhook(
         status=EventStatus.PENDING,
         next_attempt_at=now,
     )
+    outbox = StreamOutbox(
+        endpoint_id=endpoint.id,
+        event_id=event_id,
+        envelope=envelope,
+    )
     db.add(event)
-
     try:
+        await db.flush()
+        db.add(outbox)
         await db.commit()
-        await db.refresh(event)
     except IntegrityError:
         await db.rollback()
         existing = await db.scalar(
@@ -407,23 +432,20 @@ async def ingest_webhook(
             )
         raise
 
-    body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    signature = sign_payload(body_bytes, endpoint.signing_secret)
-    envelope = {
-        "event_id": str(event.id),
-        "endpoint_id": str(endpoint.id),
-        "payload": payload,
-        "headers": {
-            "Content-Type": "application/json",
-            "X-PulseHook-Signature": signature,
-            "X-PulseHook-Event-Id": str(event.id),
-        },
-    }
-    await publish_event(redis, endpoint.id, envelope)
+    # Best-effort immediate publish; worker outbox flushes if Redis is unavailable.
+    try:
+        await publish_event(redis, endpoint.id, envelope)
+        outbox.published_at = datetime.now(timezone.utc)
+        await db.commit()
+    except RedisError as exc:
+        logging.getLogger("pulsehook.ingest").warning(
+            "outbox_publish_deferred",
+            extra={"event_id": str(event_id), "endpoint_id": str(endpoint.id), "error": str(exc)},
+        )
 
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
-        content={"event_id": str(event.id)},
+        content={"event_id": str(event_id)},
     )
 
 
@@ -536,11 +558,10 @@ async def get_metrics(
 async def ws_listen(
     websocket: WebSocket,
     endpoint_id: uuid.UUID,
-    token: str | None = Query(default=None),
     last_id: str = Query(default="$"),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    raw_token = token or websocket.headers.get("x-api-key")
+    raw_token = websocket.headers.get("x-api-key")
     if not raw_token:
         auth = websocket.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):

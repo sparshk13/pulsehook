@@ -35,8 +35,17 @@ Distributed webhook gateway, local tunnel CLI, and signature verification SDK.
 
 ## Docker Quickstart
 
+Copy `.env.example` to `.env` and set a strong `API_KEYS` value, then run:
+
 ```bash
+cp .env.example .env
 docker-compose up --build
+```
+
+For production databases, run Alembic migrations before starting the API/worker:
+
+```bash
+alembic upgrade head
 ```
 
 Services started:

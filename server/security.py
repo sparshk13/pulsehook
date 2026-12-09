@@ -4,7 +4,7 @@ import ipaddress
 import socket
 import time
 from collections.abc import Mapping
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from server.config import settings
 
@@ -103,6 +103,28 @@ def validate_target_url(
     if not resolved_ips:
         raise SSRFValidationError(f"No IP addresses resolved for {host}")
     return resolved_ips
+
+
+def build_pinned_target(
+    url: str,
+    allow_private: bool | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Validate URL and return (pinned_url, host_header, sni_hostname) to prevent DNS rebinding."""
+    use_allow_private = settings.ALLOW_PRIVATE_TARGETS if allow_private is None else allow_private
+    resolved_ips = validate_target_url(url, allow_private=use_allow_private)
+    if not resolved_ips:
+        return url, None, None
+
+    parsed = urlparse(url)
+    ip = resolved_ips[0]
+    ip_host = f"[{ip}]" if ":" in ip else ip
+    netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urlunparse(
+        (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+    )
+    host_header = parsed.netloc
+    sni_hostname = parsed.hostname if parsed.scheme == "https" else None
+    return pinned_url, host_header, sni_hostname
 
 
 def sanitize_headers(headers: Mapping[str, str]) -> dict[str, str]:

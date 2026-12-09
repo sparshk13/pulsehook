@@ -28,6 +28,8 @@ services:
     ports:
       - "8000:8000"
     environment:
+      ENV: ${ENV:-production}
+      API_KEYS: ${API_KEYS:?API_KEYS must be set}
       DATABASE_URL: postgresql+asyncpg://pulsehook:pulsehook@postgres:5432/pulsehook
       REDIS_URL: redis://redis:6379/0
     depends_on:
@@ -40,6 +42,8 @@ services:
     build: .
     command: ["python", "-m", "server.worker"]
     environment:
+      ENV: ${ENV:-production}
+      API_KEYS: ${API_KEYS:?API_KEYS must be set}
       DATABASE_URL: postgresql+asyncpg://pulsehook:pulsehook@postgres:5432/pulsehook
       REDIS_URL: redis://redis:6379/0
     depends_on:

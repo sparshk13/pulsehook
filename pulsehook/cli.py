@@ -18,15 +18,44 @@ FORWARD_TIMEOUT = httpx.Timeout(10.0, connect=3.0, read=10.0)
 def _to_ws_url(
     server_url: str,
     endpoint_id: str,
-    api_key: str | None = None,
     last_id: str = "$",
 ) -> str:
     parsed = urlparse(server_url.rstrip("/"))
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     query = f"last_id={last_id}"
-    if api_key:
-        query = f"token={api_key}&{query}"
     return urlunparse((ws_scheme, parsed.netloc, f"/ws/listen/{endpoint_id}", "", query, ""))
+
+
+async def _forward_with_retry(
+    client: httpx.AsyncClient,
+    forward: str,
+    body_bytes: bytes,
+    headers: dict[str, str],
+    event_id: str,
+    max_attempts: int = 5,
+) -> bool:
+    """Forward a webhook locally with bounded exponential backoff. Returns True on success."""
+    delay = 0.5
+    for attempt in range(1, max_attempts + 1):
+        start = time.perf_counter()
+        try:
+            resp = await client.post(forward, content=body_bytes, headers=headers)
+            elapsed_ms = int((time.perf_counter() - start) * 1000)
+            typer.echo(
+                f"[{resp.status_code} {resp.reason_phrase}] {elapsed_ms}ms | event_id={event_id}"
+            )
+            if resp.status_code < 500:
+                return True
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError) as exc:
+            elapsed_ms = int((time.perf_counter() - start) * 1000)
+            typer.echo(
+                f"[ERR {type(exc).__name__}] {elapsed_ms}ms | event_id={event_id} (attempt {attempt}/{max_attempts})",
+                err=True,
+            )
+        if attempt < max_attempts:
+            await asyncio.sleep(delay)
+            delay = min(15.0, delay * 2)
+    return False
 
 
 def _matches_filter(payload: Any, filter_expr: str | None) -> bool:
@@ -49,23 +78,24 @@ async def _listen_loop(
 ) -> None:
     backoff = 1.0
     last_stream_id = "$"
+    ws_headers = {"X-API-Key": api_key} if api_key else {}
 
     async with httpx.AsyncClient(timeout=FORWARD_TIMEOUT) as client:
         while True:
-            ws_url = _to_ws_url(server, endpoint, api_key=api_key, last_id=last_stream_id)
+            ws_url = _to_ws_url(server, endpoint, last_id=last_stream_id)
             try:
                 typer.echo(f"Connecting to {ws_url} -> forwarding to {forward}")
-                async with websockets.connect(ws_url) as ws:
+                async with websockets.connect(ws_url, additional_headers=ws_headers) as ws:
                     backoff = 1.0
                     typer.echo("Connected. Waiting for webhooks...")
                     async for raw_msg in ws:
                         envelope = json.loads(raw_msg)
-                        if "stream_id" in envelope:
-                            last_stream_id = envelope["stream_id"]
                         event_id = envelope.get("event_id", "unknown")
                         payload = envelope.get("payload", {})
 
                         if not _matches_filter(payload, event_filter):
+                            if "stream_id" in envelope:
+                                last_stream_id = envelope["stream_id"]
                             continue
 
                         headers = envelope.get("headers", {})
@@ -73,23 +103,11 @@ async def _listen_loop(
                             payload, separators=(",", ":"), sort_keys=True
                         ).encode("utf-8")
 
-                        start = time.perf_counter()
-                        try:
-                            resp = await client.post(
-                                forward,
-                                content=body_bytes,
-                                headers=headers,
-                            )
-                            elapsed_ms = int((time.perf_counter() - start) * 1000)
-                            typer.echo(
-                                f"[{resp.status_code} {resp.reason_phrase}] {elapsed_ms}ms | event_id={event_id}"
-                            )
-                        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError) as exc:
-                            elapsed_ms = int((time.perf_counter() - start) * 1000)
-                            typer.echo(
-                                f"[ERR {type(exc).__name__}] {elapsed_ms}ms | event_id={event_id}",
-                                err=True,
-                            )
+                        delivered = await _forward_with_retry(
+                            client, forward, body_bytes, headers, event_id
+                        )
+                        if delivered and "stream_id" in envelope:
+                            last_stream_id = envelope["stream_id"]
             except (websockets.WebSocketException, OSError) as exc:
                 typer.echo(
                     f"Disconnected ({type(exc).__name__}). Reconnecting in {backoff:.0f}s...",
