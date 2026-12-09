@@ -13,6 +13,9 @@ from server.main import app
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", settings.DATABASE_URL)
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", settings.REDIS_URL)
 
+settings.API_KEYS = "test_key_a:team-a,test_key_b:team-b"
+settings.ALLOW_PRIVATE_TARGETS = False
+
 
 @pytest.fixture
 async def db_engine():
@@ -57,7 +60,11 @@ async def api_client(
     app.state.redis = redis_client
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"X-API-Key": "test_key_a"},
+    ) as client:
         yield client
 
     app.dependency_overrides.clear()

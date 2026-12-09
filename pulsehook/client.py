@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import httpx
@@ -11,10 +12,14 @@ class PulseHookClient:
     def __init__(
         self,
         base_url: str = "http://localhost:8000",
+        api_key: str | None = None,
         timeout: httpx.Timeout = DEFAULT_TIMEOUT,
     ) -> None:
+        key = api_key or os.getenv("PULSEHOOK_API_KEY")
+        headers = {"X-API-Key": key} if key else {}
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
+            headers=headers,
             timeout=timeout,
         )
 
@@ -85,10 +90,14 @@ class AsyncPulseHookClient:
     def __init__(
         self,
         base_url: str = "http://localhost:8000",
+        api_key: str | None = None,
         timeout: httpx.Timeout = DEFAULT_TIMEOUT,
     ) -> None:
+        key = api_key or os.getenv("PULSEHOOK_API_KEY")
+        headers = {"X-API-Key": key} if key else {}
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
+            headers=headers,
             timeout=timeout,
         )
 

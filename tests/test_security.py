@@ -8,7 +8,14 @@ from fastapi import Depends, FastAPI
 
 from pulsehook.cli import _matches_filter
 from pulsehook.verifier import verify_hmac, verify_signature as sdk_verify_signature
-from server.security import sign_payload, verify_inbound_signature, verify_signature
+from server.security import (
+    SSRFValidationError,
+    sanitize_headers,
+    sign_payload,
+    validate_target_url,
+    verify_inbound_signature,
+    verify_signature,
+)
 
 
 def test_valid_hmac_signature() -> None:
@@ -104,3 +111,49 @@ def test_cli_payload_filter() -> None:
     assert _matches_filter(payload, "event=invoice.failed") is False
     assert _matches_filter(payload, "amount") is True
     assert _matches_filter(payload, "missing") is False
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://example.com/hook",
+        "http://localhost:8000/hook",
+        "http://127.0.0.1:8000/hook",
+        "http://10.0.0.1/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.1/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8000/hook",
+        "http://[fe80::1]/hook",
+        "http://internal.local/hook",
+    ],
+)
+def test_ssrf_blocks_unsafe_urls(bad_url: str) -> None:
+    with pytest.raises(SSRFValidationError):
+        validate_target_url(bad_url, allow_private=False)
+
+
+def test_ssrf_blocks_dns_rebinding_to_private_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(SSRFValidationError):
+        validate_target_url("https://rebind.example.com/hook", allow_private=False)
+
+
+def test_sanitize_headers_redacts_secrets() -> None:
+    raw = {
+        "Authorization": "Bearer super-secret",
+        "Cookie": "session=xyz",
+        "X-API-Key": "secret-key",
+        "Content-Type": "application/json",
+        "X-Request-Id": "req-123",
+    }
+    clean = sanitize_headers(raw)
+    assert "authorization" not in clean
+    assert "cookie" not in clean
+    assert "x-api-key" not in clean
+    assert clean == {"content-type": "application/json", "x-request-id": "req-123"}

@@ -25,6 +25,7 @@ from server.db import Base
 
 class EventStatus(str, enum.Enum):
     PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
     DELIVERED = "DELIVERED"
     DEAD = "DEAD"
 
@@ -38,6 +39,9 @@ class Endpoint(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="default", index=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     target_url: Mapped[str] = mapped_column(String(2048), nullable=False)
@@ -78,6 +82,10 @@ class WebhookEvent(Base):
         nullable=False,
         index=True,
     )
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

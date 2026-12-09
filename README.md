@@ -98,8 +98,9 @@ pulsehook replay-dead --server http://localhost:8000 --endpoint <endpoint-uuid>
 
 ## Key Production Capabilities
 
-- **Two-Layer Idempotency:** Redis `SET NX` (24h TTL) backed by a PostgreSQL partial unique index on `(endpoint_id, idempotency_key)`.
-- **Inbound Signature Verification:** Optional `inbound_secret` per endpoint validates `X-PulseHook-Signature` or `X-Hub-Signature-256` at ingestion before queuing.
-- **Per-Endpoint Rate Limiting:** Optional `rate_limit_rps` enforces a Redis per-second cap in the worker, deferring excess events cleanly without tripping the circuit breaker.
-- **Circuit Breaker + Jittered Backoff:** Redis `CLOSED -> OPEN (60s) -> HALF_OPEN (1 probe)` state machine with exponential backoff and `DEAD` DLQ.
-- **Delivery Observability:** `GET /events/{event_id}` returns full `DeliveryAttempt` history (HTTP status, truncated body, latency_ms, error) and `GET /endpoints/{id}/stats` reports live queue counts, average latency, and circuit state.
+- **API Key Authentication & Tenant Isolation:** Management, event, metrics, and WebSocket routes require `X-API-Key` or `Authorization: Bearer <key>` (configured via `API_KEYS` env var as `key:owner_id` pairs).
+- **Secret Redaction:** `signing_secret` is returned **only** on `POST /endpoints` creation and never exposed in `GET` or `PATCH` responses; `inbound_secret` is never returned.
+- **SSRF Protection:** Blocks non-HTTP(S) schemes, `localhost`, `.local`/`.internal`, private/loopback/link-local/reserved IPv4 & IPv6 addresses, revalidates DNS at delivery time, and disables automatic redirects.
+- **At-Least-Once Delivery & Lease Recovery:** Workers claim events with `FOR UPDATE SKIP LOCKED` using short transactions (`PROCESSING` + `locked_until` lease), perform HTTP delivery outside DB transactions, and recover expired leases automatically if a worker crashes. `attempt_count` tracks total delivery attempts.
+- **Recoverable WebSocket Tunneling:** Backed by Redis Streams (`stream:{endpoint_id}`); `pulsehook listen` tracks `stream_id` and resumes from `last_id` on reconnect without losing events.
+- **Payload & Header Hardening:** Streaming `MAX_PAYLOAD_BYTES` enforcement (`413 Content Too Large`), header allowlisting/redaction, `GET /health` (liveness), `GET /ready` (Postgres + Redis readiness), and `GET /metrics`.

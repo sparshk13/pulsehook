@@ -1,14 +1,18 @@
 import asyncio
 import json
 import logging
+import os
 import random
+import socket
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,143 +20,280 @@ from server.circuit_breaker import CircuitBreaker
 from server.config import settings
 from server.db import async_session_factory
 from server.models import DeliveryAttempt, Endpoint, EventStatus, WebhookEvent
-from server.security import sign_payload
+from server.security import SSRFValidationError, sign_payload, validate_target_url
 
 logger = logging.getLogger("pulsehook.worker")
 
 HTTP_TIMEOUT = httpx.Timeout(10.0, connect=3.0, read=10.0)
+DEFAULT_WORKER_ID = f"{socket.gethostname()}-{os.getpid()}"
+
+
+@dataclass
+class _ClaimedJob:
+    event_id: Any
+    endpoint_id: Any
+    payload: Any
+    attempt_count: int
+    target_url: str | None
+    signing_secret: str | None
+    is_active: bool
+    rate_limit_rps: int | None
+
+
+@dataclass
+class _JobOutcome:
+    event_id: Any
+    status: EventStatus
+    attempt_count: int
+    next_attempt_at: datetime
+    record_attempt: bool = False
+    attempt_number: int = 0
+    response_status: int | None = None
+    response_body: str | None = None
+    latency_ms: float = 0.0
+    error_message: str | None = None
 
 
 async def process_batch(
     session_factory: async_sessionmaker[AsyncSession],
     http_client: httpx.AsyncClient,
     breaker: CircuitBreaker,
+    worker_id: str = DEFAULT_WORKER_ID,
 ) -> int:
-    """Poll up to 25 due events with SKIP LOCKED and dispatch them."""
+    """Claim up to 25 due/expired-lease events, deliver outside DB tx, then persist."""
+    now = datetime.now(timezone.utc)
+    lease_until = now + timedelta(seconds=settings.WORKER_LEASE_SECONDS)
+    claimed: list[_ClaimedJob] = []
+
+    # Phase 1: Short transaction to claim events with SKIP LOCKED
     async with session_factory() as session:
         async with session.begin():
             stmt = (
                 select(WebhookEvent)
                 .where(
-                    WebhookEvent.status == EventStatus.PENDING,
-                    WebhookEvent.next_attempt_at <= func.now(),
+                    or_(
+                        (WebhookEvent.status == EventStatus.PENDING)
+                        & (WebhookEvent.next_attempt_at <= func.now()),
+                        (WebhookEvent.status == EventStatus.PROCESSING)
+                        & (WebhookEvent.locked_until <= func.now()),
+                    )
                 )
                 .order_by(WebhookEvent.next_attempt_at.asc())
                 .limit(25)
                 .with_for_update(skip_locked=True)
             )
-            result = await session.execute(stmt)
-            events = list(result.scalars().all())
+            events = list((await session.scalars(stmt)).all())
             if not events:
                 return 0
 
             endpoints_cache: dict[str, Endpoint | None] = {}
-            now = datetime.now(timezone.utc)
-
             for event in events:
-                ep_id_str = str(event.endpoint_id)
-                if ep_id_str not in endpoints_cache:
-                    endpoints_cache[ep_id_str] = await session.get(
-                        Endpoint, event.endpoint_id
-                    )
-                endpoint = endpoints_cache[ep_id_str]
-                if endpoint is None or not endpoint.is_active:
-                    event.status = EventStatus.DEAD
-                    continue
+                ep_key = str(event.endpoint_id)
+                if ep_key not in endpoints_cache:
+                    endpoints_cache[ep_key] = await session.get(Endpoint, event.endpoint_id)
+                ep = endpoints_cache[ep_key]
 
-                if not await breaker.allow_request(ep_id_str):
-                    event.next_attempt_at = now + timedelta(seconds=15)
-                    logger.info(
-                        "circuit_open_deferred",
-                        extra={"event_id": str(event.id), "endpoint_id": ep_id_str},
-                    )
-                    continue
+                event.status = EventStatus.PROCESSING
+                event.locked_until = lease_until
+                event.worker_id = worker_id
 
-                if endpoint.rate_limit_rps is not None and endpoint.rate_limit_rps > 0:
-                    rl_key = f"rl:{ep_id_str}:{int(now.timestamp())}"
-                    current_rate = await breaker.redis.incr(rl_key)
-                    if current_rate == 1:
-                        await breaker.redis.expire(rl_key, 2)
-                    if current_rate > endpoint.rate_limit_rps:
-                        event.next_attempt_at = now + timedelta(seconds=1)
-                        logger.info(
-                            "rate_limit_deferred",
-                            extra={
-                                "event_id": str(event.id),
-                                "endpoint_id": ep_id_str,
-                                "limit_rps": endpoint.rate_limit_rps,
-                            },
-                        )
-                        continue
-
-                body_bytes = json.dumps(
-                    event.payload, separators=(",", ":"), sort_keys=True
-                ).encode("utf-8")
-                signature = sign_payload(body_bytes, endpoint.signing_secret)
-                headers = {
-                    "Content-Type": "application/json",
-                    "X-PulseHook-Signature": signature,
-                    "X-PulseHook-Event-Id": str(event.id),
-                }
-
-                start = time.perf_counter()
-                response_status: int | None = None
-                response_body: str | None = None
-                error_message: str | None = None
-                succeeded = False
-
-                try:
-                    resp = await http_client.post(
-                        endpoint.target_url,
-                        content=body_bytes,
-                        headers=headers,
-                    )
-                    response_status = resp.status_code
-                    response_body = resp.text[:1000]
-                    succeeded = 200 <= resp.status_code < 300
-                    if not succeeded:
-                        error_message = f"HTTP {resp.status_code}"
-                except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError) as exc:
-                    error_message = f"{type(exc).__name__}: {exc}"[:1024]
-                    logger.warning(
-                        "delivery_http_error",
-                        extra={
-                            "event_id": str(event.id),
-                            "endpoint_id": ep_id_str,
-                            "error": error_message,
-                        },
-                    )
-
-                latency_ms = (time.perf_counter() - start) * 1000.0
-                attempt_number = event.attempt_count + 1
-
-                session.add(
-                    DeliveryAttempt(
+                claimed.append(
+                    _ClaimedJob(
                         event_id=event.id,
-                        attempt_number=attempt_number,
-                        response_status=response_status,
-                        response_body=response_body,
-                        latency_ms=latency_ms,
-                        error_message=error_message,
+                        endpoint_id=event.endpoint_id,
+                        payload=event.payload,
+                        attempt_count=event.attempt_count,
+                        target_url=ep.target_url if ep else None,
+                        signing_secret=ep.signing_secret if ep else None,
+                        is_active=ep.is_active if ep else False,
+                        rate_limit_rps=ep.rate_limit_rps if ep else None,
                     )
                 )
 
-                if succeeded:
-                    event.status = EventStatus.DELIVERED
-                    await breaker.record_success(ep_id_str)
-                else:
-                    await breaker.record_failure(ep_id_str)
-                    event.attempt_count = attempt_number
-                    if event.attempt_count >= settings.MAX_RETRIES:
-                        event.status = EventStatus.DEAD
-                    else:
-                        backoff = min(
-                            300.0,
-                            (2**event.attempt_count) + random.uniform(0.0, 1.0),
-                        )
-                        event.next_attempt_at = now + timedelta(seconds=backoff)
+    # Phase 2: Deliver outside any database transaction
+    outcomes: list[_JobOutcome] = []
+    for job in claimed:
+        ep_id_str = str(job.endpoint_id)
+        if not job.target_url or not job.signing_secret or not job.is_active:
+            outcomes.append(
+                _JobOutcome(
+                    event_id=job.event_id,
+                    status=EventStatus.DEAD,
+                    attempt_count=job.attempt_count,
+                    next_attempt_at=now,
+                )
+            )
+            continue
 
-            return len(events)
+        if not await breaker.allow_request(ep_id_str):
+            logger.info(
+                "circuit_open_deferred",
+                extra={"event_id": str(job.event_id), "endpoint_id": ep_id_str, "worker_id": worker_id},
+            )
+            outcomes.append(
+                _JobOutcome(
+                    event_id=job.event_id,
+                    status=EventStatus.PENDING,
+                    attempt_count=job.attempt_count,
+                    next_attempt_at=now + timedelta(seconds=15),
+                )
+            )
+            continue
+
+        if job.rate_limit_rps is not None and job.rate_limit_rps > 0:
+            rl_key = f"rl:{ep_id_str}:{int(now.timestamp())}"
+            current_rate = await breaker.redis.incr(rl_key)
+            if current_rate == 1:
+                await breaker.redis.expire(rl_key, 2)
+            if current_rate > job.rate_limit_rps:
+                logger.info(
+                    "rate_limit_deferred",
+                    extra={"event_id": str(job.event_id), "endpoint_id": ep_id_str, "worker_id": worker_id},
+                )
+                outcomes.append(
+                    _JobOutcome(
+                        event_id=job.event_id,
+                        status=EventStatus.PENDING,
+                        attempt_count=job.attempt_count,
+                        next_attempt_at=now + timedelta(seconds=1),
+                    )
+                )
+                continue
+
+        # Revalidate target URL at delivery time (anti-DNS-rebinding SSRF check)
+        try:
+            validate_target_url(job.target_url)
+        except SSRFValidationError as exc:
+            logger.warning(
+                "ssrf_blocked",
+                extra={
+                    "event_id": str(job.event_id),
+                    "endpoint_id": ep_id_str,
+                    "worker_id": worker_id,
+                    "error_category": "ssrf_blocked",
+                    "error": str(exc),
+                },
+            )
+            outcomes.append(
+                _JobOutcome(
+                    event_id=job.event_id,
+                    status=EventStatus.DEAD,
+                    attempt_count=job.attempt_count + 1,
+                    next_attempt_at=now,
+                    record_attempt=True,
+                    attempt_number=job.attempt_count + 1,
+                    error_message=f"ssrf_blocked: {exc}"[:1024],
+                )
+            )
+            continue
+
+        body_bytes = json.dumps(job.payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        signature = sign_payload(body_bytes, job.signing_secret)
+        headers = {
+            "Content-Type": "application/json",
+            "X-PulseHook-Signature": signature,
+            "X-PulseHook-Event-Id": str(job.event_id),
+        }
+
+        start = time.perf_counter()
+        response_status: int | None = None
+        response_body: str | None = None
+        error_message: str | None = None
+        succeeded = False
+
+        try:
+            resp = await http_client.post(
+                job.target_url,
+                content=body_bytes,
+                headers=headers,
+                follow_redirects=False,
+            )
+            response_status = resp.status_code
+            response_body = resp.text[:1000]
+            succeeded = 200 <= resp.status_code < 300
+            if not succeeded:
+                error_message = f"http_error: HTTP {resp.status_code}"
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError) as exc:
+            error_message = f"network_error: {type(exc).__name__}: {exc}"[:1024]
+            logger.warning(
+                "delivery_http_error",
+                extra={
+                    "event_id": str(job.event_id),
+                    "endpoint_id": ep_id_str,
+                    "worker_id": worker_id,
+                    "error_category": "network_error",
+                    "error": error_message,
+                },
+            )
+
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        attempt_number = job.attempt_count + 1
+
+        if succeeded:
+            await breaker.record_success(ep_id_str)
+            outcomes.append(
+                _JobOutcome(
+                    event_id=job.event_id,
+                    status=EventStatus.DELIVERED,
+                    attempt_count=attempt_number,
+                    next_attempt_at=now,
+                    record_attempt=True,
+                    attempt_number=attempt_number,
+                    response_status=response_status,
+                    response_body=response_body,
+                    latency_ms=latency_ms,
+                )
+            )
+        else:
+            await breaker.record_failure(ep_id_str)
+            if attempt_number >= settings.MAX_RETRIES:
+                next_status = EventStatus.DEAD
+                next_at = now
+            else:
+                next_status = EventStatus.PENDING
+                backoff = min(300.0, (2**attempt_number) + random.uniform(0.0, 1.0))
+                next_at = now + timedelta(seconds=backoff)
+
+            outcomes.append(
+                _JobOutcome(
+                    event_id=job.event_id,
+                    status=next_status,
+                    attempt_count=attempt_number,
+                    next_attempt_at=next_at,
+                    record_attempt=True,
+                    attempt_number=attempt_number,
+                    response_status=response_status,
+                    response_body=response_body,
+                    latency_ms=latency_ms,
+                    error_message=error_message,
+                )
+            )
+
+    # Phase 3: Short transaction to persist outcomes & delivery attempts
+    async with session_factory() as session:
+        async with session.begin():
+            for out in outcomes:
+                ev = await session.get(WebhookEvent, out.event_id)
+                if ev is None:
+                    continue
+                ev.status = out.status
+                ev.attempt_count = out.attempt_count
+                ev.next_attempt_at = out.next_attempt_at
+                ev.locked_until = None
+                ev.worker_id = None
+                if out.record_attempt:
+                    session.add(
+                        DeliveryAttempt(
+                            event_id=out.event_id,
+                            attempt_number=out.attempt_number,
+                            response_status=out.response_status,
+                            response_body=out.response_body,
+                            latency_ms=out.latency_ms,
+                            error_message=out.error_message,
+                        )
+                    )
+
+    return len(claimed)
 
 
 async def run_worker() -> None:
@@ -160,7 +301,7 @@ async def run_worker() -> None:
     redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     breaker = CircuitBreaker(redis)
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http_client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False) as http_client:
         try:
             while True:
                 try:
@@ -170,7 +311,11 @@ async def run_worker() -> None:
                 except (SQLAlchemyError, RedisError, httpx.HTTPError) as exc:
                     logger.error(
                         "worker_batch_error",
-                        extra={"error": f"{type(exc).__name__}: {exc}"},
+                        extra={
+                            "worker_id": DEFAULT_WORKER_ID,
+                            "error_category": "internal_error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
                     )
                     processed = 0
 

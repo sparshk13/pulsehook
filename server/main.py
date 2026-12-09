@@ -4,34 +4,42 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 from redis.asyncio import Redis
-from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError
+from redis.exceptions import RedisError
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.circuit_breaker import CircuitBreaker
 from server.config import settings
 from server.db import Base, engine, get_db
 from server.models import DeliveryAttempt, Endpoint, EventStatus, WebhookEvent
-from server.security import sign_payload, verify_inbound_signature
+from server.security import (
+    SSRFValidationError,
+    authenticate_api_key,
+    sanitize_headers,
+    sign_payload,
+    validate_target_url,
+    verify_inbound_signature,
+)
 from server.stream import publish_event, stream_endpoint_events
 
 
 class EndpointCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     target_url: HttpUrl
-    inbound_secret: str | None = None
+    inbound_secret: str | None = Field(default=None, max_length=128)
     rate_limit_rps: int | None = Field(default=None, ge=1)
 
 
 class EndpointUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     target_url: HttpUrl | None = None
     is_active: bool | None = None
-    inbound_secret: str | None = None
+    inbound_secret: str | None = Field(default=None, max_length=128)
     rate_limit_rps: int | None = Field(default=None, ge=1)
 
 
@@ -41,11 +49,13 @@ class EndpointOut(BaseModel):
     id: uuid.UUID
     name: str
     target_url: str
-    signing_secret: str
-    inbound_secret: str | None
     rate_limit_rps: int | None
     is_active: bool
     created_at: datetime
+
+
+class EndpointCreateOut(EndpointOut):
+    signing_secret: str
 
 
 class DeliveryAttemptOut(BaseModel):
@@ -80,15 +90,11 @@ class EventDetailOut(EventOut):
 class EndpointStatsOut(BaseModel):
     endpoint_id: uuid.UUID
     pending_count: int
+    processing_count: int
     delivered_count: int
     dead_count: int
     avg_latency_ms: float | None
     circuit_state: str
-
-
-class IngestAccepted(BaseModel):
-    event_id: uuid.UUID
-    status: str = "accepted"
 
 
 @asynccontextmanager
@@ -105,7 +111,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PulseHook Gateway",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -114,17 +120,81 @@ def get_redis(request: Request) -> Redis:
     return request.app.state.redis
 
 
+def _extract_token(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> str | None:
+    if x_api_key:
+        return x_api_key.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+def require_owner(
+    token: str | None = Depends(_extract_token),
+) -> str:
+    owner_id = authenticate_api_key(token)
+    if owner_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
+        )
+    return owner_id
+
+
+async def _get_owned_endpoint(
+    endpoint_id: uuid.UUID,
+    owner_id: str,
+    db: AsyncSession,
+) -> Endpoint:
+    endpoint = await db.get(Endpoint, endpoint_id)
+    if endpoint is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    if endpoint.owner_id != owner_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    return endpoint
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
+    """Lightweight liveness probe."""
     return {"status": "ok"}
 
 
-@app.post("/endpoints", response_model=EndpointOut, status_code=status.HTTP_201_CREATED)
+@app.get("/ready")
+async def ready(
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+) -> JSONResponse:
+    """Readiness probe verifying PostgreSQL and Redis connectivity."""
+    try:
+        await db.execute(text("SELECT 1"))
+        await redis.ping()
+    except (SQLAlchemyError, RedisError):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "unavailable"},
+        )
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ready"})
+
+
+@app.post("/endpoints", response_model=EndpointCreateOut, status_code=status.HTTP_201_CREATED)
 async def create_endpoint(
     body: EndpointCreate,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> Endpoint:
+    try:
+        validate_target_url(str(body.target_url))
+    except SSRFValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
     endpoint = Endpoint(
+        owner_id=owner_id,
         name=body.name,
         target_url=str(body.target_url),
         inbound_secret=body.inbound_secret,
@@ -137,8 +207,15 @@ async def create_endpoint(
 
 
 @app.get("/endpoints", response_model=list[EndpointOut])
-async def list_endpoints(db: AsyncSession = Depends(get_db)) -> list[Endpoint]:
-    result = await db.execute(select(Endpoint).order_by(Endpoint.created_at.desc()))
+async def list_endpoints(
+    owner_id: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+) -> list[Endpoint]:
+    result = await db.execute(
+        select(Endpoint)
+        .where(Endpoint.owner_id == owner_id)
+        .order_by(Endpoint.created_at.desc())
+    )
     return list(result.scalars().all())
 
 
@@ -146,15 +223,23 @@ async def list_endpoints(db: AsyncSession = Depends(get_db)) -> list[Endpoint]:
 async def update_endpoint(
     endpoint_id: uuid.UUID,
     body: EndpointUpdate,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> Endpoint:
-    endpoint = await db.get(Endpoint, endpoint_id)
-    if endpoint is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    endpoint = await _get_owned_endpoint(endpoint_id, owner_id, db)
 
     updates = body.model_dump(exclude_unset=True)
     if "target_url" in updates and updates["target_url"] is not None:
-        updates["target_url"] = str(updates["target_url"])
+        target_str = str(updates["target_url"])
+        try:
+            validate_target_url(target_str)
+        except SSRFValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        updates["target_url"] = target_str
+
     for field, value in updates.items():
         setattr(endpoint, field, value)
 
@@ -166,12 +251,11 @@ async def update_endpoint(
 @app.get("/endpoints/{endpoint_id}/stats", response_model=EndpointStatsOut)
 async def get_endpoint_stats(
     endpoint_id: uuid.UUID,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
     redis: Redis = Depends(get_redis),
 ) -> EndpointStatsOut:
-    endpoint = await db.get(Endpoint, endpoint_id)
-    if endpoint is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    await _get_owned_endpoint(endpoint_id, owner_id, db)
 
     counts_stmt = (
         select(WebhookEvent.status, func.count(WebhookEvent.id))
@@ -191,6 +275,7 @@ async def get_endpoint_stats(
     return EndpointStatsOut(
         endpoint_id=endpoint_id,
         pending_count=counts.get(EventStatus.PENDING, 0),
+        processing_count=counts.get(EventStatus.PROCESSING, 0),
         delivered_count=counts.get(EventStatus.DELIVERED, 0),
         dead_count=counts.get(EventStatus.DEAD, 0),
         avg_latency_ms=round(float(avg_latency), 2) if avg_latency is not None else None,
@@ -201,11 +286,10 @@ async def get_endpoint_stats(
 @app.post("/endpoints/{endpoint_id}/replay-dead")
 async def replay_dead_events(
     endpoint_id: uuid.UUID,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    endpoint = await db.get(Endpoint, endpoint_id)
-    if endpoint is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    await _get_owned_endpoint(endpoint_id, owner_id, db)
 
     stmt = (
         update(WebhookEvent)
@@ -217,6 +301,8 @@ async def replay_dead_events(
             status=EventStatus.PENDING,
             attempt_count=0,
             next_attempt_at=datetime.now(timezone.utc),
+            locked_until=None,
+            worker_id=None,
         )
     )
     result = await db.execute(stmt)
@@ -238,7 +324,28 @@ async def ingest_webhook(
     if not endpoint.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Endpoint is inactive")
 
-    raw_body = await request.body()
+    if settings.INBOUND_RATE_LIMIT_RPS is not None and settings.INBOUND_RATE_LIMIT_RPS > 0:
+        rl_key = f"rl_in:{endpoint_id}:{int(datetime.now(timezone.utc).timestamp())}"
+        current_rate = await redis.incr(rl_key)
+        if current_rate == 1:
+            await redis.expire(rl_key, 2)
+        if current_rate > settings.INBOUND_RATE_LIMIT_RPS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Inbound rate limit exceeded",
+            )
+
+    # Stream body with strict incremental size enforcement
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > settings.MAX_PAYLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Payload exceeds maximum size of {settings.MAX_PAYLOAD_BYTES} bytes",
+            )
+    raw_body = bytes(buf)
+
     if endpoint.inbound_secret and not verify_inbound_signature(
         raw_body, request.headers, endpoint.inbound_secret
     ):
@@ -275,7 +382,7 @@ async def ingest_webhook(
     event = WebhookEvent(
         endpoint_id=endpoint.id,
         idempotency_key=x_idempotency_key,
-        headers=dict(request.headers),
+        headers=sanitize_headers(request.headers),
         payload=payload,
         status=EventStatus.PENDING,
         next_attempt_at=now,
@@ -324,10 +431,18 @@ async def ingest_webhook(
 async def list_events(
     endpoint_id: uuid.UUID | None = None,
     limit: int = 50,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> list[WebhookEvent]:
-    stmt = select(WebhookEvent).order_by(WebhookEvent.created_at.desc()).limit(limit)
+    stmt = (
+        select(WebhookEvent)
+        .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
+        .where(Endpoint.owner_id == owner_id)
+        .order_by(WebhookEvent.created_at.desc())
+        .limit(limit)
+    )
     if endpoint_id is not None:
+        await _get_owned_endpoint(endpoint_id, owner_id, db)
         stmt = stmt.where(WebhookEvent.endpoint_id == endpoint_id)
     result = await db.execute(stmt)
     return list(result.scalars().all())
@@ -336,11 +451,13 @@ async def list_events(
 @app.get("/events/{event_id}", response_model=EventDetailOut)
 async def get_event_detail(
     event_id: uuid.UUID,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> EventDetailOut:
     event = await db.get(WebhookEvent, event_id)
     if event is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    await _get_owned_endpoint(event.endpoint_id, owner_id, db)
 
     attempts_stmt = (
         select(DeliveryAttempt)
@@ -364,21 +481,80 @@ async def get_event_detail(
 @app.post("/events/{event_id}/replay")
 async def replay_event(
     event_id: uuid.UUID,
+    owner_id: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     event = await db.get(WebhookEvent, event_id)
     if event is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    await _get_owned_endpoint(event.endpoint_id, owner_id, db)
 
     event.status = EventStatus.PENDING
     event.attempt_count = 0
     event.next_attempt_at = datetime.now(timezone.utc)
+    event.locked_until = None
+    event.worker_id = None
     await db.commit()
 
     return {"event_id": str(event.id), "status": event.status.value}
 
 
+@app.get("/metrics")
+async def get_metrics(
+    owner_id: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return aggregate delivery metrics for the authenticated owner."""
+    counts_stmt = (
+        select(WebhookEvent.status, func.count(WebhookEvent.id))
+        .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
+        .where(Endpoint.owner_id == owner_id)
+        .group_by(WebhookEvent.status)
+    )
+    counts = {row[0]: row[1] for row in (await db.execute(counts_stmt)).all()}
+
+    attempts_stmt = (
+        select(func.count(DeliveryAttempt.id), func.avg(DeliveryAttempt.latency_ms))
+        .join(WebhookEvent, DeliveryAttempt.event_id == WebhookEvent.id)
+        .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
+        .where(Endpoint.owner_id == owner_id)
+    )
+    total_attempts, avg_latency = (await db.execute(attempts_stmt)).one()
+
+    return {
+        "queue_depth": counts.get(EventStatus.PENDING, 0) + counts.get(EventStatus.PROCESSING, 0),
+        "pending_events": counts.get(EventStatus.PENDING, 0),
+        "processing_events": counts.get(EventStatus.PROCESSING, 0),
+        "delivered_events": counts.get(EventStatus.DELIVERED, 0),
+        "dead_events": counts.get(EventStatus.DEAD, 0),
+        "total_delivery_attempts": int(total_attempts or 0),
+        "avg_latency_ms": round(float(avg_latency), 2) if avg_latency is not None else None,
+    }
+
+
 @app.websocket("/ws/listen/{endpoint_id}")
-async def ws_listen(websocket: WebSocket, endpoint_id: uuid.UUID) -> None:
+async def ws_listen(
+    websocket: WebSocket,
+    endpoint_id: uuid.UUID,
+    token: str | None = Query(default=None),
+    last_id: str = Query(default="$"),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    raw_token = token or websocket.headers.get("x-api-key")
+    if not raw_token:
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            raw_token = auth[7:].strip()
+
+    owner_id = authenticate_api_key(raw_token)
+    if owner_id is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    endpoint = await db.get(Endpoint, endpoint_id)
+    if endpoint is None or endpoint.owner_id != owner_id:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     redis: Redis = websocket.app.state.redis
-    await stream_endpoint_events(websocket, redis, endpoint_id)
+    await stream_endpoint_events(websocket, redis, endpoint_id, last_id=last_id)

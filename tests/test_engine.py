@@ -14,7 +14,7 @@ from server.security import sign_payload
 from server.worker import process_batch
 
 
-async def _create_endpoint(api_client: httpx.AsyncClient, target_url: str = "https://example.com/hook") -> dict:
+async def _create_endpoint(api_client: httpx.AsyncClient, target_url: str = "https://93.184.216.34/hook") -> dict:
     resp = await api_client.post(
         "/endpoints",
         json={"name": "test-endpoint", "target_url": target_url},
@@ -56,7 +56,7 @@ async def test_worker_delivery_success_and_dlq_retries(
     db_session_factory: async_sessionmaker[AsyncSession],
     redis_client: Redis,
 ) -> None:
-    ep = await _create_endpoint(api_client, target_url="https://downstream.local/webhook")
+    ep = await _create_endpoint(api_client, target_url="https://93.184.216.34/webhook")
     ep_id = ep["id"]
 
     ingest_ok = await api_client.post(f"/ingest/{ep_id}", json={"type": "ok"})
@@ -190,7 +190,7 @@ async def test_inbound_signature_and_patch_endpoint(
         "/endpoints",
         json={
             "name": "secured-ep",
-            "target_url": "https://example.com/hook",
+            "target_url": "https://93.184.216.34/hook",
             "inbound_secret": "whsec_inbound_test",
         },
     )
@@ -243,7 +243,7 @@ async def test_rate_limit_stats_event_detail_and_bulk_replay(
         "/endpoints",
         json={
             "name": "rate-limited",
-            "target_url": "https://downstream.local/hook",
+            "target_url": "https://93.184.216.34/hook",
             "rate_limit_rps": 2,
         },
     )
@@ -302,6 +302,131 @@ async def test_rate_limit_stats_event_detail_and_bulk_replay(
     assert stats_after["dead_count"] == 0
     assert stats_after["pending_count"] == 3
     assert stats_after["delivered_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_auth_and_secret_redaction(
+    api_client: httpx.AsyncClient,
+) -> None:
+    # Unauthenticated request -> 401
+    unauth = await api_client.get("/endpoints", headers={"X-API-Key": ""})
+    assert unauth.status_code == 401
+
+    # Invalid API key -> 401
+    bad_auth = await api_client.get("/endpoints", headers={"X-API-Key": "wrong_key"})
+    assert bad_auth.status_code == 401
+
+    # Create endpoint as team-a: signing_secret returned on creation ONLY
+    created = await api_client.post(
+        "/endpoints",
+        json={
+            "name": "team-a-ep",
+            "target_url": "https://93.184.216.34/hook",
+            "inbound_secret": "whsec_secret_inbound",
+        },
+    )
+    assert created.status_code == 201
+    created_data = created.json()
+    assert "signing_secret" in created_data
+    assert "inbound_secret" not in created_data
+    ep_id = created_data["id"]
+
+    # GET /endpoints and PATCH /endpoints/{id} must NOT expose secrets
+    listed = (await api_client.get("/endpoints")).json()
+    assert len(listed) == 1
+    assert "signing_secret" not in listed[0]
+    assert "inbound_secret" not in listed[0]
+
+    patched = (
+        await api_client.patch(f"/endpoints/{ep_id}", json={"name": "renamed"})
+    ).json()
+    assert "signing_secret" not in patched
+    assert "inbound_secret" not in patched
+
+    # Cross-tenant access as team-b -> 403 Forbidden
+    for method, path in [
+        ("GET", f"/endpoints/{ep_id}/stats"),
+        ("PATCH", f"/endpoints/{ep_id}"),
+        ("POST", f"/endpoints/{ep_id}/replay-dead"),
+    ]:
+        resp = await api_client.request(
+            method,
+            path,
+            json={"name": "hijack"} if method == "PATCH" else None,
+            headers={"X-API-Key": "test_key_b"},
+        )
+        assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_payload_size_limit_health_ready_and_metrics(
+    api_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    # Health & readiness
+    assert (await api_client.get("/health")).status_code == 200
+    ready = await api_client.get("/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready"}
+
+    # Payload size limit (413)
+    monkeypatch.setattr(settings, "MAX_PAYLOAD_BYTES", 64)
+    oversized = await api_client.post(
+        f"/ingest/{ep_id}",
+        json={"data": "x" * 100},
+    )
+    assert oversized.status_code == 413
+
+    # Metrics endpoint
+    metrics = await api_client.get("/metrics")
+    assert metrics.status_code == 200
+    assert "queue_depth" in metrics.json()
+    assert "total_delivery_attempts" in metrics.json()
+
+
+@pytest.mark.asyncio
+async def test_worker_lease_recovery_and_stream_durability(
+    api_client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> None:
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    ingest = await api_client.post(f"/ingest/{ep_id}", json={"lease": "recover"})
+    assert ingest.status_code == 202
+    ev_id = uuid.UUID(ingest.json()["event_id"])
+
+    # Simulate a crashed worker leaving event in PROCESSING with expired lease
+    async with db_session_factory() as session:
+        ev = await session.get(WebhookEvent, ev_id)
+        assert ev is not None
+        ev.status = EventStatus.PROCESSING
+        ev.worker_id = "dead-worker-1"
+        ev.locked_until = datetime.now(timezone.utc) - timedelta(seconds=5)
+        await session.commit()
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="recovered")
+
+    breaker = CircuitBreaker(redis_client)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as mock_http:
+        processed = await process_batch(db_session_factory, mock_http, breaker, worker_id="worker-2")
+        assert processed == 1
+
+    async with db_session_factory() as session:
+        ev = await session.get(WebhookEvent, ev_id)
+        assert ev is not None
+        assert ev.status == EventStatus.DELIVERED
+        assert ev.locked_until is None
+
+    # Verify Redis Stream durability: event published while no WS was connected is readable from 0-0
+    entries = await redis_client.xread({f"stream:{ep_id}": "0-0"}, count=10)
+    assert len(entries) == 1
+    assert len(entries[0][1]) == 1
 
 
 @pytest.mark.asyncio
@@ -340,7 +465,7 @@ async def test_inbound_signature_and_patch_endpoint(
         "/endpoints",
         json={
             "name": "secured-ep",
-            "target_url": "https://example.com/hook",
+            "target_url": "https://93.184.216.34/hook",
             "inbound_secret": "whsec_inbound_test",
         },
     )
@@ -393,7 +518,7 @@ async def test_rate_limit_stats_event_detail_and_bulk_replay(
         "/endpoints",
         json={
             "name": "rate-limited",
-            "target_url": "https://downstream.local/hook",
+            "target_url": "https://93.184.216.34/hook",
             "rate_limit_rps": 2,
         },
     )
@@ -452,3 +577,128 @@ async def test_rate_limit_stats_event_detail_and_bulk_replay(
     assert stats_after["dead_count"] == 0
     assert stats_after["pending_count"] == 3
     assert stats_after["delivered_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_auth_and_secret_redaction(
+    api_client: httpx.AsyncClient,
+) -> None:
+    # Unauthenticated request -> 401
+    unauth = await api_client.get("/endpoints", headers={"X-API-Key": ""})
+    assert unauth.status_code == 401
+
+    # Invalid API key -> 401
+    bad_auth = await api_client.get("/endpoints", headers={"X-API-Key": "wrong_key"})
+    assert bad_auth.status_code == 401
+
+    # Create endpoint as team-a: signing_secret returned on creation ONLY
+    created = await api_client.post(
+        "/endpoints",
+        json={
+            "name": "team-a-ep",
+            "target_url": "https://93.184.216.34/hook",
+            "inbound_secret": "whsec_secret_inbound",
+        },
+    )
+    assert created.status_code == 201
+    created_data = created.json()
+    assert "signing_secret" in created_data
+    assert "inbound_secret" not in created_data
+    ep_id = created_data["id"]
+
+    # GET /endpoints and PATCH /endpoints/{id} must NOT expose secrets
+    listed = (await api_client.get("/endpoints")).json()
+    assert len(listed) == 1
+    assert "signing_secret" not in listed[0]
+    assert "inbound_secret" not in listed[0]
+
+    patched = (
+        await api_client.patch(f"/endpoints/{ep_id}", json={"name": "renamed"})
+    ).json()
+    assert "signing_secret" not in patched
+    assert "inbound_secret" not in patched
+
+    # Cross-tenant access as team-b -> 403 Forbidden
+    for method, path in [
+        ("GET", f"/endpoints/{ep_id}/stats"),
+        ("PATCH", f"/endpoints/{ep_id}"),
+        ("POST", f"/endpoints/{ep_id}/replay-dead"),
+    ]:
+        resp = await api_client.request(
+            method,
+            path,
+            json={"name": "hijack"} if method == "PATCH" else None,
+            headers={"X-API-Key": "test_key_b"},
+        )
+        assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_payload_size_limit_health_ready_and_metrics(
+    api_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    # Health & readiness
+    assert (await api_client.get("/health")).status_code == 200
+    ready = await api_client.get("/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready"}
+
+    # Payload size limit (413)
+    monkeypatch.setattr(settings, "MAX_PAYLOAD_BYTES", 64)
+    oversized = await api_client.post(
+        f"/ingest/{ep_id}",
+        json={"data": "x" * 100},
+    )
+    assert oversized.status_code == 413
+
+    # Metrics endpoint
+    metrics = await api_client.get("/metrics")
+    assert metrics.status_code == 200
+    assert "queue_depth" in metrics.json()
+    assert "total_delivery_attempts" in metrics.json()
+
+
+@pytest.mark.asyncio
+async def test_worker_lease_recovery_and_stream_durability(
+    api_client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> None:
+    ep = await _create_endpoint(api_client)
+    ep_id = ep["id"]
+
+    ingest = await api_client.post(f"/ingest/{ep_id}", json={"lease": "recover"})
+    assert ingest.status_code == 202
+    ev_id = uuid.UUID(ingest.json()["event_id"])
+
+    # Simulate a crashed worker leaving event in PROCESSING with expired lease
+    async with db_session_factory() as session:
+        ev = await session.get(WebhookEvent, ev_id)
+        assert ev is not None
+        ev.status = EventStatus.PROCESSING
+        ev.worker_id = "dead-worker-1"
+        ev.locked_until = datetime.now(timezone.utc) - timedelta(seconds=5)
+        await session.commit()
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="recovered")
+
+    breaker = CircuitBreaker(redis_client)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as mock_http:
+        processed = await process_batch(db_session_factory, mock_http, breaker, worker_id="worker-2")
+        assert processed == 1
+
+    async with db_session_factory() as session:
+        ev = await session.get(WebhookEvent, ev_id)
+        assert ev is not None
+        assert ev.status == EventStatus.DELIVERED
+        assert ev.locked_until is None
+
+    # Verify Redis Stream durability: event published while no WS was connected is readable from 0-0
+    entries = await redis_client.xread({f"stream:{ep_id}": "0-0"}, count=10)
+    assert len(entries) == 1
+    assert len(entries[0][1]) == 1
