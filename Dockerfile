@@ -24,6 +24,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 COPY server ./server
 COPY pulsehook ./pulsehook
+COPY alembic.ini ./
+COPY alembic ./alembic
 
 EXPOSE 8000
 
