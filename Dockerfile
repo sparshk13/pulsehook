@@ -26,7 +26,10 @@ COPY server ./server
 COPY pulsehook ./pulsehook
 COPY alembic.ini ./
 COPY alembic ./alembic
+COPY start.sh ./
+
+RUN chmod +x ./start.sh
 
 EXPOSE 8000
 
-CMD ["uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["./start.sh"]
